@@ -591,8 +591,11 @@ class BaseModelRunner:
                 self.shm.unlink()
             dist.destroy_process_group()
         if not self.enforce_eager:
+            torch.cuda.synchronize()
             del self.graphs, self.graph_pool
-        torch.cuda.synchronize()
+            del self.graph_vars, self.prefill_graphs, self.prefill_graph_vars
+        else:
+            torch.cuda.synchronize()
 
     def loop(self):
         while True:
@@ -978,12 +981,14 @@ class BaseModelRunner:
             return
 
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
+        buckets = tuple(
+            bucket
+            for bucket in buckets
+            if (bucket + self.block_size - 1) // self.block_size <= config.num_kvcache_blocks
+        )
+        if not buckets:
+            return
         required_dummy_blocks = (max(buckets) + self.block_size - 1) // self.block_size
-        if config.num_kvcache_blocks < required_dummy_blocks:
-            raise RuntimeError(
-                "CUDA graph prefill needs at least "
-                f"{required_dummy_blocks} KV blocks, got {config.num_kvcache_blocks}"
-            )
 
         for bucket in reversed(buckets):
             graph = torch.cuda.CUDAGraph()

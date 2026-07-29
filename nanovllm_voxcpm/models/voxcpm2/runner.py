@@ -178,6 +178,11 @@ class VoxCPM2Runner(BaseModelRunner):
             events["vae_end"].record()
         vae_decoder_outputs = vae_decoder_outputs_gpu.cpu().numpy()
         stop_flag = outputs["stop_flag"].cpu().tolist()
+        np_latents = latents.to(torch.float32).cpu().numpy()
+        if events is not None:
+            events["d2h_end"].record()
+            events["d2h_end"].synchronize()
+
         ret_waveforms = []
         for i, pad_len in enumerate(pad_lengths):
             ret_waveforms.append(
@@ -187,11 +192,8 @@ class VoxCPM2Runner(BaseModelRunner):
                 ]
             )
 
-        np_latents = latents.to(torch.float32).cpu().numpy()
         timings_ms = None
         if events is not None:
-            events["d2h_end"].record()
-            events["d2h_end"].synchronize()
             timings_ms = {
                 "tensor_prep": events["prep_start"].elapsed_time(events["prep_end"]),
                 "model": events["prep_end"].elapsed_time(events["model_end"]),

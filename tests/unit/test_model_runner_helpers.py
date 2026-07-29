@@ -32,6 +32,39 @@ def test_cut_inputs_and_assign_outputs():
         assign_outputs({"missing": torch.tensor([1])}, {"a": torch.empty(1)}, 1)
 
 
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (None, (16, 32, 64, 128)),
+        ("64,16,32,16", (16, 32, 64)),
+        ("", ()),
+    ],
+)
+def test_parse_prefill_graph_buckets(raw_value, expected):
+    from nanovllm_voxcpm.engine.model_runner import parse_prefill_graph_buckets
+
+    assert parse_prefill_graph_buckets(raw_value) == expected
+
+
+@pytest.mark.parametrize("raw_value", ["0,16", "-1", "wat"])
+def test_parse_prefill_graph_buckets_rejects_invalid_values(raw_value):
+    from nanovllm_voxcpm.engine.model_runner import parse_prefill_graph_buckets
+
+    with pytest.raises(ValueError, match="NANOVLLM_PREFILL_GRAPH_BUCKETS"):
+        parse_prefill_graph_buckets(raw_value)
+
+
+def test_select_prefill_graph_bucket_uses_smallest_fit_and_falls_back():
+    from nanovllm_voxcpm.engine.model_runner import select_prefill_graph_bucket
+
+    buckets = (16, 32, 64, 128)
+    assert select_prefill_graph_bucket(1, buckets) == 16
+    assert select_prefill_graph_bucket(16, buckets) == 16
+    assert select_prefill_graph_bucket(17, buckets) == 32
+    assert select_prefill_graph_bucket(128, buckets) == 128
+    assert select_prefill_graph_bucket(129, buckets) is None
+
+
 def test_select_lora_payload_for_rank():
     from nanovllm_voxcpm.engine.model_runner import select_lora_payload_for_rank
 

@@ -118,6 +118,32 @@ def select_lora_payload_for_rank(payload, rank: int):
 
 _RPC_FILE_SENTINEL = "__rpc_file__"
 _NUM_KVCACHE_BLOCKS_ENV = "NANOVLLM_SERVERPOOL_NUM_KVCACHE_BLOCKS"
+_PREFILL_GRAPH_BUCKETS_ENV = "NANOVLLM_PREFILL_GRAPH_BUCKETS"
+
+
+def parse_prefill_graph_buckets(raw_value: str | None) -> tuple[int, ...]:
+    """Parse the batch-one prefill graph lengths.
+
+    An empty value disables prefill graphs.  Keeping this environment-driven
+    avoids widening the public engine API while the feature is experimental.
+    """
+    if raw_value is None:
+        raw_value = "16,32,64,128"
+    if not raw_value.strip():
+        return ()
+    try:
+        buckets = tuple(sorted({int(item.strip()) for item in raw_value.split(",") if item.strip()}))
+    except ValueError as exc:
+        raise ValueError(
+            f"{_PREFILL_GRAPH_BUCKETS_ENV} must be a comma-separated list of positive integers"
+        ) from exc
+    if not buckets or buckets[0] <= 0:
+        raise ValueError(f"{_PREFILL_GRAPH_BUCKETS_ENV} must contain only positive integers")
+    return buckets
+
+
+def select_prefill_graph_bucket(token_count: int, buckets: tuple[int, ...]) -> int | None:
+    return next((bucket for bucket in buckets if token_count <= bucket), None)
 
 
 def _env_int(name: str) -> int | None:
@@ -209,6 +235,9 @@ class BaseModelRunner:
         self._config = config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
+        self.prefill_graph_buckets = parse_prefill_graph_buckets(
+            os.environ.get(_PREFILL_GRAPH_BUCKETS_ENV)
+        )
         if sys.platform == "win32":
             import torch._dynamo as dynamo_mod
 
@@ -671,7 +700,11 @@ class BaseModelRunner:
                 else:
                     end = start + seq.last_block_num_tokens
                 slot_mapping_list.extend(list(range(start, end)))
-        if cu_seqlens_k_list[-1] > cu_seqlens_q_list[-1]:  # prefix cache
+        # Graph-prefill always reads K/V through the paged cache.  Supplying a
+        # block table for ordinary eager prefill is equivalent to reading the
+        # just-written values, and lets run_model choose a graph without having
+        # to rebuild context after tensor preparation.
+        if any(seq.block_table for seq in seqs):
             block_tables = self.prepare_block_tables(seqs)
 
         positions = torch.tensor(positions_list, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
@@ -921,6 +954,119 @@ class BaseModelRunner:
             lora_domains=lora_domains,
             outputs=outputs,
         )
+        self.capture_prefill_cudagraphs()
+
+    @torch.inference_mode()
+    def capture_prefill_cudagraphs(self):
+        """Capture transformer/flow prefill graphs for one request per bucket.
+
+        Real tokens are copied into the right edge of each static input.  The
+        left padding has slot_mapping=-1, so it never writes KV state.  Paged
+        attention receives the real key length; FlashAttention's bottom-right
+        causal alignment therefore lines the real query tail up with real keys,
+        while padding queries are discarded by the model's final-token select.
+        """
+        config = self._config
+        buckets = tuple(
+            bucket
+            for bucket in self.prefill_graph_buckets
+            if bucket <= config.max_num_batched_tokens and bucket <= config.max_model_len
+        )
+        self.prefill_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.prefill_graph_vars: dict[int, dict] = {}
+        if not buckets:
+            return
+
+        max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
+        required_dummy_blocks = (max(buckets) + self.block_size - 1) // self.block_size
+        if config.num_kvcache_blocks < required_dummy_blocks:
+            raise RuntimeError(
+                "CUDA graph prefill needs at least "
+                f"{required_dummy_blocks} KV blocks, got {config.num_kvcache_blocks}"
+            )
+
+        for bucket in reversed(buckets):
+            graph = torch.cuda.CUDAGraph()
+            positions = torch.zeros(bucket, dtype=torch.int64)
+            inputs = {"positions": positions}
+            inputs.update(self.make_dummy_inputs(1, bucket))
+            outputs = self.make_dummy_outputs(1)
+
+            slot_mapping = torch.arange(bucket, dtype=torch.int32)
+            cu_seqlens_q = torch.tensor([0, bucket], dtype=torch.int32)
+            cu_seqlens_k = torch.tensor([0, bucket], dtype=torch.int32)
+            block_tables = torch.full((1, max_num_blocks), -1, dtype=torch.int32)
+            block_tables[0, :required_dummy_blocks] = torch.arange(
+                required_dummy_blocks, dtype=torch.int32
+            )
+            set_context(
+                True,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=bucket,
+                max_seqlen_k=config.max_model_len,
+                slot_mapping=slot_mapping,
+                block_tables=block_tables,
+            )
+            for domain, context in {
+                LM_LORA_DOMAIN: build_lora_context_from_slot_list([-1] * bucket),
+                PROJ_LORA_DOMAIN: build_lora_context_from_slot_list([-1]),
+                DIT_LORA_DOMAIN: build_lora_context_from_slot_list(
+                    [-1] * self._dit_lora_rows_per_sample()
+                ),
+            }.items():
+                set_lora_context(context, domain=domain)
+
+            if isinstance(outputs, torch.Tensor):
+                outputs[:] = self.model(**inputs)
+            else:
+                assign_outputs(self.model(**inputs), outputs, 1)
+            with torch.cuda.graph(graph, self.graph_pool):
+                if isinstance(outputs, torch.Tensor):
+                    outputs[:] = self.model(**inputs)
+                else:
+                    assign_outputs(self.model(**inputs), outputs, 1)
+
+            self.prefill_graphs[bucket] = graph
+            self.prefill_graph_vars[bucket] = {
+                "inputs": inputs,
+                "outputs": outputs,
+                "slot_mapping": slot_mapping,
+                "cu_seqlens_k": cu_seqlens_k,
+                "block_tables": block_tables,
+            }
+            torch.cuda.synchronize()
+            reset_all_contexts()
+
+    def _run_prefill_graph(self, inputs: dict, bucket: int):
+        context = get_context()
+        graph_vars = self.prefill_graph_vars[bucket]
+        token_count = inputs["positions"].size(0)
+        pad = bucket - token_count
+
+        for name, source in inputs.items():
+            if name not in graph_vars["inputs"]:
+                raise ValueError(f"Input {name} is required")
+            target = graph_vars["inputs"][name]
+            if target.size(0) == bucket:
+                target.zero_()
+                target[pad:].copy_(source, non_blocking=True)
+            else:
+                target.copy_(source, non_blocking=True)
+
+        graph_vars["slot_mapping"].fill_(-1)
+        graph_vars["slot_mapping"][pad:].copy_(context.slot_mapping, non_blocking=True)
+        graph_vars["cu_seqlens_k"][1].copy_(context.cu_seqlens_k[-1], non_blocking=True)
+        graph_vars["block_tables"].fill_(-1)
+        graph_vars["block_tables"][:, : context.block_tables.size(1)].copy_(
+            context.block_tables, non_blocking=True
+        )
+        graph = self.prefill_graphs[bucket]
+        graph.replay()
+        outputs = graph_vars["outputs"]
+        if isinstance(outputs, torch.Tensor):
+            return outputs[:1]
+        return cut_inputs(outputs, 1)
 
     @torch.inference_mode()
     def run_model(self, inputs: dict, is_prefill: bool):
@@ -930,6 +1076,18 @@ class BaseModelRunner:
         )
         has_lora_graph = has_active_lora and bool(getattr(self, "graphs", {}).get("lora"))
         try:
+            if is_prefill and not self.enforce_eager and not has_active_lora:
+                context = get_context()
+                token_count = inputs["positions"].size(0)
+                bucket = select_prefill_graph_bucket(token_count, self.prefill_graph_buckets)
+                if (
+                    bucket is not None
+                    and bucket in getattr(self, "prefill_graphs", {})
+                    and context.cu_seqlens_q is not None
+                    and context.cu_seqlens_q.numel() == 2
+                    and context.block_tables is not None
+                ):
+                    return self._run_prefill_graph(inputs, bucket)
             if (
                 is_prefill
                 or self.enforce_eager

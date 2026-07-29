@@ -1,3 +1,5 @@
+import json
+import logging
 import os
 from dataclasses import dataclass
 from multiprocessing.synchronize import Event
@@ -12,6 +14,12 @@ from nanovllm_voxcpm.models.voxcpm2.config import VoxCPM2Config
 from nanovllm_voxcpm.models.voxcpm2.model import VoxCPM2Model
 from nanovllm_voxcpm.utils.loader import load_model
 from nanovllm_voxcpm.utils.seed import derive_step_seed
+
+logger = logging.getLogger(__name__)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 @dataclass
@@ -42,6 +50,7 @@ class VoxCPM2Runner(BaseModelRunner):
         self.feat_dim = config.model_config.feat_dim
         self.patch_size = config.model_config.patch_size
         self.lora_config = config.lora_config
+        self.phase_timing = _env_flag("NANOVLLM_PHASE_TIMING")
         super().__init__(config, rank, device_idx, distributed_port, event)
 
     @property
@@ -87,6 +96,14 @@ class VoxCPM2Runner(BaseModelRunner):
         )
 
     def run(self, seqs: list[RunnerTask[VoxCPM2Payload]], is_prefill: bool):
+        events = None
+        if self.phase_timing:
+            events = {
+                name: torch.cuda.Event(enable_timing=True)
+                for name in ("prep_start", "prep_end", "model_end", "vae_end", "d2h_end")
+            }
+            events["prep_start"].record()
+
         positions = self.prepare_prefill_context(seqs) if is_prefill else self.prepare_decode_context(seqs)
         inputs = {"positions": positions}
 
@@ -134,7 +151,11 @@ class VoxCPM2Runner(BaseModelRunner):
 
         inputs["z_noise"] = z_noise
 
+        if events is not None:
+            events["prep_end"].record()
         outputs = self.run_model(inputs, is_prefill)
+        if events is not None:
+            events["model_end"].record()
         latents = outputs["latents"]
 
         pad_lengths = [
@@ -152,7 +173,10 @@ class VoxCPM2Runner(BaseModelRunner):
                 )
             vae_decoder_inputs[i, pad_len : pad_len + self.patch_size] = latents[i].to(torch.float32)
 
-        vae_decoder_outputs = self.vae.decode(vae_decoder_inputs.permute(0, 2, 1))[:, 0, :].cpu().numpy()
+        vae_decoder_outputs_gpu = self.vae.decode(vae_decoder_inputs.permute(0, 2, 1))[:, 0, :]
+        if events is not None:
+            events["vae_end"].record()
+        vae_decoder_outputs = vae_decoder_outputs_gpu.cpu().numpy()
         stop_flag = outputs["stop_flag"].cpu().tolist()
         ret_waveforms = []
         for i, pad_len in enumerate(pad_lengths):
@@ -164,7 +188,34 @@ class VoxCPM2Runner(BaseModelRunner):
             )
 
         np_latents = latents.to(torch.float32).cpu().numpy()
+        timings_ms = None
+        if events is not None:
+            events["d2h_end"].record()
+            events["d2h_end"].synchronize()
+            timings_ms = {
+                "tensor_prep": events["prep_start"].elapsed_time(events["prep_end"]),
+                "model": events["prep_end"].elapsed_time(events["model_end"]),
+                "vae_decode": events["model_end"].elapsed_time(events["vae_end"]),
+                "cpu_transfer": events["vae_end"].elapsed_time(events["d2h_end"]),
+            }
+            logger.info(
+                "voxcpm_phase_timing %s",
+                json.dumps(
+                    {
+                        "phase": "prefill" if is_prefill else "decode",
+                        "batch_size": len(seqs),
+                        "query_tokens": int(positions.size(0)),
+                        **timings_ms,
+                    },
+                    sort_keys=True,
+                ),
+            )
         return [
-            {"latents": np_latents[i], "stop_flag": stop_flag[i], "waveforms": ret_waveforms[i]}
+            {
+                "latents": np_latents[i],
+                "stop_flag": stop_flag[i],
+                "waveforms": ret_waveforms[i],
+                **({"timings_ms": timings_ms} if timings_ms is not None else {}),
+            }
             for i in range(len(seqs))
         ]

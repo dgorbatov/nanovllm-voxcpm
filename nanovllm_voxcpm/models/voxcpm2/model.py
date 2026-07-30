@@ -620,7 +620,11 @@ class VoxCPM2Model(nn.Module):
 
         context = get_context()
         if context.is_prefill:
-            last_indices = context.cu_seqlens_q[1:] - 1
+            last_indices = (
+                context.output_indices
+                if context.output_indices is not None
+                else context.cu_seqlens_q[1:] - 1
+            )
             lm_hidden = enc_outputs[last_indices].contiguous()
         else:
             lm_hidden = enc_outputs
@@ -630,7 +634,11 @@ class VoxCPM2Model(nn.Module):
         )
         ralm_outputs = self.residual_lm(residual_inputs, positions)
         if context.is_prefill:
-            last_indices = context.cu_seqlens_q[1:] - 1
+            last_indices = (
+                context.output_indices
+                if context.output_indices is not None
+                else context.cu_seqlens_q[1:] - 1
+            )
             ralm_hidden = ralm_outputs[last_indices].contiguous()
             prefix_feat_cond = feat[last_indices].contiguous()
         else:

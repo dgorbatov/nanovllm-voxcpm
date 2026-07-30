@@ -567,17 +567,30 @@ class BaseModelRunner:
                 )
 
         assert self._config.num_kvcache_blocks > 0
+        allocated_num_blocks = self._config.num_kvcache_blocks
+        self.prefill_graph_scratch_blocks: list[int] = []
+        if not self.enforce_eager and self.prefill_graph_buckets:
+            reserve = (max(self.prefill_graph_buckets) + self.block_size - 1) // self.block_size
+            if allocated_num_blocks > reserve:
+                scheduler_num_blocks = allocated_num_blocks - reserve
+                self.prefill_graph_scratch_blocks = list(
+                    range(scheduler_num_blocks, allocated_num_blocks)
+                )
+                # The tensors include the reserved tail, while the scheduler
+                # sees only request-owned blocks and can never allocate the
+                # graph-padding scratch pages.
+                self._config.num_kvcache_blocks = scheduler_num_blocks
 
         for module in self.model.modules():
             if isinstance(module, Attention) and module.is_causal:
                 module.k_cache = torch.empty(
-                    self._config.num_kvcache_blocks,
+                    allocated_num_blocks,
                     self.block_size,
                     module.num_kv_heads,
                     module.head_dim,
                 )
                 module.v_cache = torch.empty(
-                    self._config.num_kvcache_blocks,
+                    allocated_num_blocks,
                     self.block_size,
                     module.num_kv_heads,
                     module.head_dim,
@@ -963,11 +976,11 @@ class BaseModelRunner:
     def capture_prefill_cudagraphs(self):
         """Capture transformer/flow prefill graphs for one request per bucket.
 
-        Real tokens are copied into the right edge of each static input.  The
-        left padding has slot_mapping=-1, so it never writes KV state.  Paged
-        attention receives the real key length; FlashAttention's bottom-right
-        causal alignment therefore lines the real query tail up with real keys,
-        while padding queries are discarded by the model's final-token select.
+        Padding and real tokens are represented as two packed attention
+        sequences. Padding writes only to KV pages reserved from the scheduler;
+        real tokens keep their request-owned block table. This prevents padded
+        queries from attending real text (or producing empty-row NaNs) while the
+        model selects only the real sequence's final token.
         """
         config = self._config
         buckets = tuple(
@@ -977,7 +990,7 @@ class BaseModelRunner:
         )
         self.prefill_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.prefill_graph_vars: dict[int, dict] = {}
-        if not buckets:
+        if not buckets or not self.prefill_graph_scratch_blocks:
             return
 
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
@@ -997,11 +1010,24 @@ class BaseModelRunner:
             inputs.update(self.make_dummy_inputs(1, bucket))
             outputs = self.make_dummy_outputs(1)
 
-            slot_mapping = torch.arange(bucket, dtype=torch.int32)
-            cu_seqlens_q = torch.tensor([0, bucket], dtype=torch.int32)
-            cu_seqlens_k = torch.tensor([0, bucket], dtype=torch.int32)
-            block_tables = torch.full((1, max_num_blocks), -1, dtype=torch.int32)
-            block_tables[0, :required_dummy_blocks] = torch.arange(
+            scratch_slots = torch.arange(
+                self.prefill_graph_scratch_blocks[0] * self.block_size,
+                self.prefill_graph_scratch_blocks[0] * self.block_size
+                + len(self.prefill_graph_scratch_blocks) * self.block_size,
+                dtype=torch.int32,
+            )
+            capture_pad = 1
+            slot_mapping = torch.empty(bucket, dtype=torch.int32)
+            slot_mapping[:capture_pad] = scratch_slots[:capture_pad]
+            slot_mapping[capture_pad:] = torch.arange(bucket - capture_pad, dtype=torch.int32)
+            output_indices = torch.tensor([bucket - 1], dtype=torch.int64)
+            cu_seqlens_q = torch.tensor([0, capture_pad, bucket], dtype=torch.int32)
+            cu_seqlens_k = torch.tensor([0, capture_pad, bucket], dtype=torch.int32)
+            block_tables = torch.full((2, max_num_blocks), -1, dtype=torch.int32)
+            block_tables[0, : len(self.prefill_graph_scratch_blocks)] = torch.tensor(
+                self.prefill_graph_scratch_blocks, dtype=torch.int32
+            )
+            block_tables[1, :required_dummy_blocks] = torch.arange(
                 required_dummy_blocks, dtype=torch.int32
             )
             set_context(
@@ -1012,6 +1038,7 @@ class BaseModelRunner:
                 max_seqlen_k=config.max_model_len,
                 slot_mapping=slot_mapping,
                 block_tables=block_tables,
+                output_indices=output_indices,
             )
             for domain, context in {
                 LM_LORA_DOMAIN: build_lora_context_from_slot_list([-1] * bucket),
@@ -1037,8 +1064,11 @@ class BaseModelRunner:
                 "inputs": inputs,
                 "outputs": outputs,
                 "slot_mapping": slot_mapping,
+                "output_indices": output_indices,
+                "cu_seqlens_q": cu_seqlens_q,
                 "cu_seqlens_k": cu_seqlens_k,
                 "block_tables": block_tables,
+                "scratch_slots": scratch_slots,
             }
             torch.cuda.synchronize()
             reset_all_contexts()
@@ -1059,11 +1089,17 @@ class BaseModelRunner:
             else:
                 target.copy_(source, non_blocking=True)
 
-        graph_vars["slot_mapping"].fill_(-1)
+        graph_vars["slot_mapping"][:pad].copy_(
+            graph_vars["scratch_slots"][:pad], non_blocking=True
+        )
         graph_vars["slot_mapping"][pad:].copy_(context.slot_mapping, non_blocking=True)
-        graph_vars["cu_seqlens_k"][1].copy_(context.cu_seqlens_k[-1], non_blocking=True)
-        graph_vars["block_tables"].fill_(-1)
-        graph_vars["block_tables"][:, : context.block_tables.size(1)].copy_(
+        graph_vars["cu_seqlens_q"][1] = pad
+        graph_vars["cu_seqlens_k"][1] = pad
+        graph_vars["cu_seqlens_k"][2].copy_(
+            context.cu_seqlens_k[-1] + pad, non_blocking=True
+        )
+        graph_vars["block_tables"][1].fill_(-1)
+        graph_vars["block_tables"][1:2, : context.block_tables.size(1)].copy_(
             context.block_tables, non_blocking=True
         )
         graph = self.prefill_graphs[bucket]
@@ -1091,6 +1127,7 @@ class BaseModelRunner:
                     and context.cu_seqlens_q is not None
                     and context.cu_seqlens_q.numel() == 2
                     and context.block_tables is not None
+                    and context.max_seqlen_k <= max(self.prefill_graph_buckets)
                 ):
                     return self._run_prefill_graph(inputs, bucket)
             if (
